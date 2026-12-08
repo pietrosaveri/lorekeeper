@@ -1,0 +1,62 @@
+# Lorekeeper — the company memory for Claude
+#
+#   /       upload portal: accounts, drag-and-drop upload
+#   /mcp    MCP server for Claude; each person connects with their own token
+#
+# Goes in srv-docker/Lorekeeper/, with this repository as the `lorekeeper`
+# submodule, bind-mounted read-only: `git pull` there + `docker compose restart`
+# updates the code. Rebuild (`up -d --build`) only when uv.lock changes.
+#
+# All runtime state lives in ./state, never inside the submodule:
+#   state/memory     the company memory (a git repository)
+#   state/accounts   accounts database and encryption key — back it up
+#   state/home       caches: Docling models, Claude Code settings
+#
+# Setup:  cp lorekeeper/deploy/compose.yaml lorekeeper/deploy/.env.example .
+#         cp .env.example .env              # set LOREKEEPER_HOST
+#         mkdir -p state && sudo chown -R ${PUID:-1000}:${PGID:-1000} state
+#         docker compose up -d --build
+# Then open the portal: the first account created is the owner.
+
+services:
+  lorekeeper:
+    build: ./lorekeeper
+    image: lorekeeper:latest
+    container_name: lorekeeper
+
+    restart: unless-stopped
+
+    user: "${PUID:-1000}:${PGID:-1000}"
+
+    security_opt:
+      - no-new-privileges:true
+
+    environment:
+      TZ: Europe/Rome
+      HOME: /state/home
+      LOREKEEPER_ALLOWED_HOSTS: "${LOREKEEPER_HOST:?set LOREKEEPER_HOST in .env},lorekeeper.home.arpa"
+      GIT_AUTHOR_NAME: Lorekeeper          # each commit replaces it with the uploader's name
+      GIT_AUTHOR_EMAIL: lorekeeper@localhost
+      GIT_COMMITTER_NAME: Lorekeeper
+      GIT_COMMITTER_EMAIL: lorekeeper@localhost
+
+    labels:
+      # Local hostname (internal CA)
+      caddy_0: lorekeeper.home.arpa
+      caddy_0.tls: internal
+      caddy_0.reverse_proxy: "{{upstreams 8000}}"
+
+      # Public access: Claude on the web and the phone needs HTTPS from anywhere
+      caddy_1: ${LOREKEEPER_HOST}
+      caddy_1.reverse_proxy: "{{upstreams 8000}}"
+
+    volumes:
+      - ./lorekeeper:/app:ro
+      - ./state:/state
+
+    networks:
+      - homeserver
+
+networks:
+  homeserver:
+    external: true

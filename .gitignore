@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime data and secrets: these live on the server, never in the repository
+.env
+state/
+data/
+*.db
+
+# OS
+.DS_Store

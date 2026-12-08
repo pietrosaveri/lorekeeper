@@ -1,0 +1,40 @@
+[project]
+name = "lorekeeper"
+version = "0.1.0"
+description = "A company memory Claude explores like a codebase, over MCP"
+authors = [
+    { name = "Pietro Saveri", email = "pietrosaveri24@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "docling>=2.157.0",
+    "mcp>=2.3.0",
+    "pillow>=13.0.0",
+    "pypdfium2>=5.15.2",
+    "pyyaml>=6.0.4",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
+]
+
+[project.scripts]
+lorekeeper = "lorekeeper:main"
+
+[build-system]
+requires = ["uv_build>=0.10.7,<0.11.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+# On the Linux server, use CPU-only PyTorch (Docling needs it): the default
+# wheels bundle several GB of CUDA libraries the server cannot use.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

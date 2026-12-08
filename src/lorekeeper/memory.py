@@ -1,0 +1,199 @@
+"""The memory folder: layout, safe paths, frontmatter, seq numbers and git."""
+
+import fcntl
+import os
+import re
+import shutil
+import subprocess
+import unicodedata
+from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
+
+import yaml
+
+FOLDERS = ["knowledge", "raw", "pages", "archive", "inbox"]
+TOP_FILES = ["INSTRUCTIONS.md", "CURRENT_STATE.md", "TIMELINE.md"]
+TEMPLATES = Path(__file__).parent / "templates"
+
+
+# --- layout -----------------------------------------------------------------
+
+def init(root: Path) -> None:
+    """Create the folder layout and starter files, and commit them."""
+    root.mkdir(parents=True, exist_ok=True)
+    if not (root / ".git").exists():
+        git(root, "init", "-q", "-b", "main")
+    for name in FOLDERS:
+        (root / name).mkdir(exist_ok=True)
+        (root / name / ".gitkeep").touch()
+    for name in TOP_FILES:
+        if not (root / name).exists():
+            shutil.copy(TEMPLATES / name, root / name)
+    gitignore = root / ".gitignore"
+    if not gitignore.exists():  # files waiting in inbox/ are not part of the memory
+        gitignore.write_text("inbox/*\n!inbox/.gitkeep\n.DS_Store\n")
+    git(root, "add", "-A")
+    if git(root, "status", "--porcelain"):
+        git(root, "commit", "-q", "-m", "Set up company memory")
+
+
+def resolve(root: Path, rel: str) -> Path:
+    """Turn a path from Claude into an absolute path inside root, or refuse."""
+    root = root.resolve()
+    path = (root / rel).resolve()
+    if not path.is_relative_to(root) or ".git" in path.relative_to(root).parts:
+        raise ValueError(f"'{rel}' is outside the memory folder")
+    return path
+
+
+# --- frontmatter --------------------------------------------------------------
+
+def split_frontmatter(text: str) -> tuple[dict, str]:
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            return yaml.safe_load(text[4:end]) or {}, text[end + 5:]
+    return {}, text
+
+
+def join_frontmatter(meta: dict, body: str) -> str:
+    head = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+    return f"---\n{head}---\n\n{body.lstrip()}"
+
+
+def title_from(path: Path) -> str:
+    """'003_pricing-sheet-2024.md' -> 'Pricing sheet 2024'."""
+    name = re.sub(r"^\d+_", "", path.stem).replace("-", " ").replace("_", " ").strip()
+    return name[:1].upper() + name[1:]
+
+
+def slug_from(path: Path) -> str:
+    """'003_Listino Prezzi Società.pdf' -> 'listino-prezzi-societa'.
+
+    The slug names a document across versions: the same slug means the same document.
+    """
+    name = re.sub(r"^\d+_", "", path.stem)
+    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "file"
+
+
+def next_seq(root: Path) -> int:
+    """One more than the highest seq in knowledge/ and archive/knowledge/."""
+    highest = 0
+    for folder in ("knowledge", "archive/knowledge"):
+        for md in (root / folder).rglob("*.md"):
+            meta, _ = split_frontmatter(md.read_text(errors="replace"))
+            if isinstance(meta.get("seq"), int):
+                highest = max(highest, meta["seq"])
+    return highest + 1
+
+
+# --- writing ------------------------------------------------------------------
+
+@contextmanager
+def write_lock(root: Path):
+    """One write at a time, so seq numbers stay unique and in order."""
+    with open(root / ".git" / "lorekeeper.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def write_note(root: Path, rel: str, content: str, user: str, summary: str = "") -> dict:
+    """Write a markdown file under knowledge/ with server-set frontmatter, then commit.
+
+    Any frontmatter inside `content` is dropped: seq, dates and authorship
+    are set here. Fields the file already had (original, supersedes, ...) are kept.
+    """
+    root = root.resolve()
+    path = resolve(root, rel)
+    if not path.is_relative_to(root / "knowledge") or path.suffix != ".md":
+        raise ValueError("write_file only writes .md files under knowledge/")
+
+    with write_lock(root):
+        old = split_frontmatter(path.read_text())[0] if path.exists() else {}
+        _, body = split_frontmatter(content)
+        meta = old | {
+            "title": old.get("title") or title_from(path),
+            "summary": summary or old.get("summary", ""),
+            "seq": next_seq(root),
+            "uploaded": date.today().isoformat(),
+            "uploaded_by": user,
+            "status": "current",
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(join_frontmatter(meta, body))
+
+        rel_path = path.relative_to(root).as_posix()
+        verb = "Update" if old else "Add"
+        commit(root, [rel_path], f"seq {meta['seq']}: {verb} {rel_path}", user)
+    return meta
+
+
+def supersede(root: Path, slug: str, replaced_by: str) -> str:
+    """Move a current document (markdown, original, pages) to archive/.
+
+    Returns the archived markdown path. Call inside write_lock.
+    """
+    md = root / "knowledge" / f"{slug}.md"
+    meta, body = split_frontmatter(md.read_text())
+    tag = f"{slug}.seq{meta.get('seq', 0)}"
+
+    def move(rel: str | None, new_rel: str) -> str | None:
+        if rel and (root / rel).exists():
+            (root / new_rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(root / rel, root / new_rel)
+            return new_rel
+        return rel
+
+    if meta.get("original"):
+        meta["original"] = move(meta["original"], f"archive/raw/{tag}{Path(meta['original']).suffix}")
+    if meta.get("pages"):
+        meta["pages"] = move(meta["pages"], f"archive/pages/{tag}")
+    meta["status"] = "superseded"
+    meta["superseded_by"] = replaced_by
+
+    archived = f"archive/knowledge/{tag}.md"
+    (root / archived).parent.mkdir(parents=True, exist_ok=True)
+    (root / archived).write_text(join_frontmatter(meta, body))
+    md.unlink()
+    return archived
+
+
+# --- git ----------------------------------------------------------------------
+
+def git(root: Path, *args: str, author: str = "") -> str:
+    env = os.environ | ({"GIT_AUTHOR_NAME": author} if author else {})
+    done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, env=env)
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip() or f"git {args[0]} failed")
+    return done.stdout
+
+
+def commit(root: Path, paths: list[str], message: str, user: str) -> None:
+    """Commit the given paths, or every change when paths is empty."""
+    git(root, "add", "-A", "--", *(paths or ["."]))
+    git(root, "commit", "-q", "-m", message, author=user)
+
+
+def history(root: Path, path: str = "", rev: str = "", limit: int = 20) -> str:
+    """Git log (of everything or one file), or a file as it was at `rev`."""
+    root = root.resolve()
+    rel = resolve(root, path).relative_to(root).as_posix() if path else ""
+    if rev:
+        if not rel:
+            raise ValueError("give a path to see a file at a revision")
+        if rev.startswith("-") or not re.fullmatch(r"[\w./~^@{}-]+", rev):
+            raise ValueError(f"'{rev}' is not a valid revision")
+        return git(root, "show", f"{rev}:{rel}")
+    args = ["log", f"-n{limit}", "--date=short", "--format=%h  %ad  %an  %s"]
+    if rel:
+        args += ["--follow", "--", rel]
+    return git(root, *args) or "(no history)"
+
+
+def default_user(root: Path) -> str:
+    try:
+        return git(root, "config", "user.name").strip() or "unknown"
+    except RuntimeError:
+        return "unknown"

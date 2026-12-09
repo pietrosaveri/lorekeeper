@@ -130,6 +130,43 @@ def write_note(root: Path, rel: str, content: str, user: str, summary: str = "")
     return meta
 
 
+TEXT_TYPES = (".md", ".txt", ".csv", ".json")
+
+
+def editable(root: Path, rel: str) -> bool:
+    """Text files people may correct by hand: not originals, page images or the inbox."""
+    path = resolve(root, rel)
+    parts = path.relative_to(root.resolve()).parts
+    return (path.is_file() and path.suffix in TEXT_TYPES
+            and parts[0] != "inbox" and "raw" not in parts and "pages" not in parts)
+
+
+def save_edit(root: Path, rel: str, text: str, user: str) -> bool:
+    """Save a person's correction to a text file and commit it under their name.
+
+    The text is kept exactly as written, frontmatter included: a correction is
+    not a newer document, so it gets no new seq. Returns False if nothing changed.
+    """
+    root = root.resolve()
+    if not editable(root, rel):
+        raise ValueError(f"{rel} cannot be edited: originals, page images and the inbox are never changed")
+    path = resolve(root, rel)
+    text = text.replace("\r\n", "\n")
+    if path.suffix == ".md":
+        try:
+            split_frontmatter(text)
+        except yaml.YAMLError as e:
+            raise ValueError(f"the frontmatter between the --- lines is not valid YAML: {e}")
+
+    with write_lock(root):
+        if path.read_text() == text:
+            return False
+        path.write_text(text)
+        rel_path = path.relative_to(root).as_posix()
+        commit(root, [rel_path], f"Edit {rel_path}", user)
+    return True
+
+
 def supersede(root: Path, slug: str, replaced_by: str) -> str:
     """Move a current document (markdown, original, pages) to archive/.
 

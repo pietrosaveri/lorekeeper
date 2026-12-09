@@ -107,3 +107,55 @@ def test_claude_token_is_stored_encrypted(setup):
     stored = sqlite3.connect(data / "accounts.db").execute("select claude_token from users").fetchone()[0]
     assert b"sk-ant-oat-secret" not in stored
     assert "Linked" in client.get("/account").text
+
+
+def test_files_browse_view_and_owner_edit(setup):
+    owner, root, _ = setup
+    signup(owner, "Pietro", "p@x.it")
+    memory.write_note(root, "knowledge/prices.md", "Pro: 49 EUR", "Anna", "Prices.")
+
+    listing = owner.get("/files?path=knowledge").text
+    assert "prices.md" in listing and "Prices" in listing and "seq 1" in listing
+    view = owner.get("/files?path=knowledge/prices.md").text
+    assert "Pro: 49 EUR" in view and "Edit" in view and "Anna" in view  # history shows the author
+
+    form = owner.get("/files?path=knowledge/prices.md&edit=1").text
+    seen = re.search(r"name=seen value=(\w+)", form).group(1)
+    text = (root / "knowledge/prices.md").read_text().replace("49", "59")
+    saved = owner.post("/files?path=knowledge/prices.md", data={"text": text, "seen": seen}).text
+    assert "Saved and committed" in saved
+    assert "Pro: 59 EUR" in (root / "knowledge/prices.md").read_text()
+    assert "Pietro  Edit knowledge/prices.md" in memory.history(root, "knowledge/prices.md")
+
+    stale = owner.post("/files?path=knowledge/prices.md", data={"text": "x", "seen": seen}).text
+    assert "changed since you opened it" in stale  # the file moved on after `seen`
+    bad = owner.post("/files?path=knowledge/prices.md",
+                     data={"text": "---\ntitle: [oops\n---\n", "seen": web.digest(root / "knowledge/prices.md")}).text
+    assert "not valid YAML" in bad
+
+
+def test_members_and_originals_cannot_be_edited(setup):
+    owner, root, _ = setup
+    signup(owner, "Pietro", "p@x.it")
+    memory.write_note(root, "knowledge/prices.md", "Pro: 49 EUR", "Anna", "Prices.")
+    (root / "raw" / "prices.txt").write_text("original")
+    assert "Edit</a>" not in owner.get("/files?path=raw/prices.txt").text
+
+    member = TestClient(owner.app, base_url="http://127.0.0.1")
+    signup(member, "Anna", "a@x.it", invite=invite_code(owner))
+    assert "Edit</a>" not in member.get("/files?path=knowledge/prices.md").text
+    seen = web.digest(root / "knowledge/prices.md")
+    member.post("/files?path=knowledge/prices.md", data={"text": "hacked", "seen": seen})
+    assert "Pro: 49 EUR" in (root / "knowledge/prices.md").read_text()
+
+
+def test_raw_files_are_served_safely(setup):
+    client, root, _ = setup
+    assert client.get("/files/raw?path=TIMELINE.md").url.path == "/login"  # login required
+    signup(client, "Pietro", "p@x.it")
+    (root / "raw" / "page.html").write_text("<script>alert(1)</script>")
+    response = client.get("/files/raw?path=raw/page.html")
+    assert response.headers["content-disposition"].startswith("attachment")
+    assert response.headers["content-security-policy"] == "sandbox"
+    for bad in ["../../etc/passwd", ".git/config", "inbox/.gitkeep"]:
+        assert client.get(f"/files/raw?path={bad}").status_code == 404

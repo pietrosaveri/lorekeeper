@@ -2,12 +2,14 @@
 
 /login, /signup, /logout   accounts (the first account is the owner; others need an invite)
 /upload                    drag-and-drop upload; files are ingested one at a time
+/files                     browse the memory, pages and history; the owner can correct text files
 /account                   personal MCP token, Claude login for summaries
 /admin                     invites, people and token revocation (owner only)
 /mcp                       the MCP server; needs a personal token, sent as
                            "Authorization: Bearer <token>" or as ?token=<token>
 """
 
+import hashlib
 import html
 import queue
 import shutil
@@ -15,14 +17,14 @@ import threading
 import uuid
 from collections import deque
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from starlette.routing import Route
 
-from . import ingest, server
+from . import ingest, media, memory, server
 from .accounts import SESSION_DAYS, Accounts
 
 COOKIE = "lorekeeper_session"
@@ -114,6 +116,8 @@ class Portal:
             Route("/logout", self.logout, methods=["POST"]),
             Route("/upload", self.upload, methods=both),
             Route("/jobs", self.job_list),
+            Route("/files", self.files, methods=both),
+            Route("/files/raw", self.raw_file),
             Route("/account", self.account, methods=both),
             Route("/admin", self.admin, methods=both),
         ]
@@ -292,6 +296,127 @@ class Portal:
                 <input name=claude_token type=password autocomplete=off></label>
               <button>Save</button></form>""", user)
 
+    # --- files --------------------------------------------------------------------
+
+    async def files(self, request: Request):
+        """Browse the memory. The owner can also correct text files; each save is a
+        commit under their name, so it shows in the history and can be undone."""
+        user = self.user(request)
+        if not user:
+            return RedirectResponse("/login", 303)
+        rel = request.query_params.get("path", "").strip("/")
+        try:
+            path = memory.resolve(self.root, rel)
+        except ValueError:
+            path = None
+        if path is None or not path.exists() or (rel.split("/")[0] == "inbox"):
+            return page("Files", "<p class=error>Not found.</p>", user)
+        if path.is_dir():
+            return page("Files", crumbs(rel) + self.listing(path, rel), user)
+
+        notice, draft = "", None
+        can_edit = user["role"] == "owner" and memory.editable(self.root, rel)
+        if request.method == "POST" and can_edit:
+            form = await request.form()
+            draft = form.get("text", "")
+            if form.get("seen") != digest(path):
+                notice = alert("This file changed since you opened it (an upload or another edit). "
+                               "Copy your text, reload, and edit again.")
+            else:
+                try:
+                    changed = memory.save_edit(self.root, rel, draft, user["name"])
+                    notice = "<p class=ok>Saved and committed.</p>" if changed else "<p>No changes.</p>"
+                    draft = None
+                except ValueError as problem:
+                    notice = alert(str(problem))
+
+        editing = can_edit and (draft is not None or request.query_params.get("edit"))
+        return page(path.name, crumbs(rel) + notice
+                    + self.file_view(path, rel, can_edit, editing, draft), user)
+
+    def listing(self, folder: Path, rel: str) -> str:
+        rows = []
+        entries = sorted(folder.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
+        for entry in entries:
+            if entry.name.startswith(".") or (not rel and entry.name == "inbox"):
+                continue
+            target = f"{rel}/{entry.name}".strip("/")
+            details = ""
+            if entry.is_dir():
+                details = f"{sum(1 for p in entry.iterdir() if not p.name.startswith('.'))} items"
+            elif entry.suffix == ".md":
+                meta, _ = memory.split_frontmatter(entry.read_text(errors="replace"))
+                bits = [meta.get("title"), meta.get("status"),
+                        f"seq {meta['seq']}" if "seq" in meta else None,
+                        "needs review" if meta.get("needs_review") else None]
+                details = " · ".join(e(str(b)) for b in bits if b)
+            else:
+                details = f"{entry.stat().st_size / 1024:,.0f} KB"
+            name = e(entry.name) + ("/" if entry.is_dir() else "")
+            rows.append(f'<tr><td><a href="/files?path={quote(target)}">{name}</a></td>'
+                        f"<td>{details}</td></tr>")
+        return ("<table><thead><tr><th>Name</th><th>Details</th></tr></thead><tbody>"
+                + ("".join(rows) or "<tr><td colspan=2>Empty.</td></tr>") + "</tbody></table>")
+
+    def file_view(self, path: Path, rel: str, can_edit: bool, editing: bool, draft) -> str:
+        raw = f"/files/raw?path={quote(rel)}"
+        parts = []
+        if path.suffix.lower() in media.IMAGE_TYPES:
+            parts.append(f'<p><a href="{raw}"><img src="{raw}" class=page alt=""></a></p>')
+        elif path.suffix in memory.TEXT_TYPES:
+            text = path.read_text(errors="replace")
+            if editing:
+                parts.append(f"""
+                  <form method=post>
+                    <input type=hidden name=seen value={digest(path)}>
+                    <textarea name=text rows=28 spellcheck=false>{e(draft if draft is not None else text)}</textarea>
+                    <p class=hint>Saving commits the file under your name; it keeps its seq,
+                       because a correction is not a newer document.</p>
+                    <div class=row><button>Save</button>
+                      <a href="/files?path={quote(rel)}">Cancel</a></div>
+                  </form>""")
+            else:
+                if can_edit:
+                    parts.append(f'<p><a class=button href="/files?path={quote(rel)}&edit=1">Edit</a></p>')
+                parts.append(f"<pre class=file>{e(text)}</pre>")
+            meta, _ = memory.split_frontmatter(text) if path.suffix == ".md" else ({}, "")
+            if meta.get("original"):
+                parts.append(f'<p>Original: <a href="/files/raw?path={quote(meta["original"])}">'
+                             f'{e(meta["original"])}</a></p>')
+            if meta.get("pages") and not editing:
+                pages = sorted((self.root / meta["pages"]).glob("page-*.png"))
+                thumbs = "".join(
+                    f'<a href="/files/raw?path={quote(meta["pages"] + "/" + p.name)}">'
+                    f'<img src="/files/raw?path={quote(meta["pages"] + "/" + p.name)}" '
+                    f'loading=lazy alt="{e(p.name)}"></a>' for p in pages)
+                parts.append(f"<h2>Pages</h2><div class=thumbs>{thumbs}</div>")
+        else:
+            parts.append(f'<p><a class=button href="{raw}">Open {e(path.name)}</a></p>')
+
+        if not editing:
+            log = memory.history(self.root, rel, limit=20)
+            parts.append(f"<h2>History</h2><pre>{e(log)}</pre>")
+        return "".join(parts)
+
+    async def raw_file(self, request: Request):
+        """A file as stored. Images and PDFs open in the browser; anything else
+        downloads, and nothing uploaded can run scripts in the portal's origin."""
+        if not self.user(request):
+            return RedirectResponse("/login", 303)
+        rel = request.query_params.get("path", "")
+        try:
+            path = memory.resolve(self.root, rel)
+        except ValueError:
+            path = None
+        if path is None or not path.is_file() or rel.split("/")[0] == "inbox":
+            return HTMLResponse("Not found", 404)
+        inline = path.suffix.lower() in media.IMAGE_TYPES | {".pdf"}
+        return FileResponse(path, filename=path.name,
+                            content_disposition_type="inline" if inline else "attachment",
+                            headers={"X-Content-Type-Options": "nosniff",
+                                     "Content-Security-Policy": "sandbox" if not inline else
+                                     "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"})
+
     # --- admin --------------------------------------------------------------------
 
     async def admin(self, request: Request):
@@ -345,12 +470,25 @@ def page(title: str, body: str, user: dict | None = None) -> HTMLResponse:
     nav = ""
     if user:
         admin = '<a href="/admin">People</a>' if user["role"] == "owner" else ""
-        nav = f"""<nav><a href="/upload">Upload</a><a href="/account">Account</a>{admin}
+        nav = f"""<nav><a href="/upload">Upload</a><a href="/files">Files</a>
+                  <a href="/account">Account</a>{admin}
                   <form method=post action=/logout><button class=link>Log out</button></form></nav>"""
     return HTMLResponse(f"""<!doctype html>
 <html><head><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1">
 <title>{e(title)} · Lorekeeper</title><style>{CSS}</style></head>
 <body><header><b>Lorekeeper</b>{nav}</header><main><h1>{e(title)}</h1>{body}</main></body></html>""")
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def crumbs(rel: str) -> str:
+    links, so_far = ['<a href="/files">memory</a>'], ""
+    for part in [p for p in rel.split("/") if p]:
+        so_far = f"{so_far}/{part}".strip("/")
+        links.append(f'<a href="/files?path={quote(so_far)}">{e(part)}</a>')
+    return f'<p class=crumbs>{" / ".join(links)}</p>'
 
 
 def alert(message: str) -> str:
@@ -383,11 +521,20 @@ button.link { background: none; color: #0b57d0; padding: 0; }
 .zone { border: 2px dashed #bbb; border-radius: 10px; padding: 32px; text-align: center;
         font-weight: 400; cursor: pointer; background: #fff; }
 .zone.over { border-color: #0b57d0; background: #eef4ff; }
-pre { background: #f0f0f0; padding: 10px; border-radius: 6px; white-space: pre-wrap; word-break: break-all; }
+pre { background: #f0f0f0; padding: 10px; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #chosen { background: none; margin: 8px 0 0; text-align: left; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e5e5e5; vertical-align: top; }
 .error { color: #b3261e; } .ok { color: #146c2e; }
+.crumbs { color: #666; } .hint { color: #666; font-size: 13px; margin: 0; }
+pre.file { max-height: 70vh; overflow: auto; }
+textarea { font: 13px/1.5 ui-monospace, monospace; padding: 10px; border: 1px solid #ccc;
+           border-radius: 6px; width: 100%; box-sizing: border-box; }
+.row { display: flex; gap: 16px; align-items: center; }
+a.button { display: inline-block; padding: 8px 16px; border-radius: 6px; background: #1d1d1f; color: #fff; }
+img.page { max-width: 100%; border: 1px solid #e5e5e5; }
+.thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+.thumbs img { width: 100%; border: 1px solid #e5e5e5; }
 """
 
 UPLOAD_JS = """

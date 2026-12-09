@@ -28,6 +28,12 @@ services:
 
     user: "${PUID:-1000}:${PGID:-1000}"
 
+    # Docling (PyTorch) and LibreOffice can use a lot of memory on a big document.
+    # Past this cap Docker kills only this container (and restarts it), instead of
+    # the whole server freezing. Raise it in .env if conversions get killed.
+    mem_limit: ${LOREKEEPER_MEM_LIMIT:-3g}
+    memswap_limit: ${LOREKEEPER_MEM_LIMIT:-3g}
+
     security_opt:
       - no-new-privileges:true
 

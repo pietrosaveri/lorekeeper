@@ -42,7 +42,11 @@ claude mcp add lorekeeper -- uv run --directory ~/Desktop/lorekeeper lorekeeper 
   if `claude` is not on the PATH.
 - Page images for Word, PowerPoint and Excel files need LibreOffice (`soffice`) on the PATH;
   PDFs need nothing extra.
-- Docling downloads its models on the first run.
+- Docling downloads its models on the first run, and converts each file in a child process:
+  its memory is freed after every file, and running out of memory fails only that file.
+- OCR is off: scanned pages are still read from their page images. Set `LOREKEEPER_OCR=1`
+  to turn it on (more memory, and a model download that can fail).
+- Uploads waiting when the server stops are picked up again when it starts.
 
 ## Deploy
 

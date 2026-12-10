@@ -7,10 +7,13 @@
 """
 
 import json
+import multiprocessing
 import os
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from datetime import date
 from pathlib import Path
 
@@ -22,6 +25,7 @@ PAGE_MAX_PX = 1568  # long side of a page image; larger images are downscaled by
 SUMMARY_CHARS = 40_000  # how much converted text the summariser reads
 PAGES_TO_CHECK = 3  # page images the summariser looks at
 CLAUDE = os.environ.get("LOREKEEPER_CLAUDE", "claude")
+OCR = os.environ.get("LOREKEEPER_OCR") == "1"  # off: page images cover scanned pages
 
 
 def ingest(root: Path, file: Path, user: str, note: str = "", batch: str = "",
@@ -108,19 +112,33 @@ def ingest_inbox(root: Path, user: str, **options) -> list[dict]:
 
 # --- 2. convert ---------------------------------------------------------------
 
-_converter = None
-
-
 def convert(path: Path) -> str:
-    """Markdown text of a file, with a <!-- page N --> marker before each page."""
+    """Markdown text of a file, with a <!-- page N --> marker before each page.
+
+    Docling runs in a child process: its memory is freed after each file, and if
+    it runs out of memory only this conversion fails, not the whole server.
+    """
     if path.suffix.lower() in TEXT_TYPES:
         return path.read_text(errors="replace")
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        try:
+            return pool.submit(_docling, str(path)).result()
+        except BrokenProcessPool:
+            raise RuntimeError("Docling stopped, most likely out of memory") from None
 
-    global _converter
-    if _converter is None:  # loading Docling's models is slow: do it once
-        from docling.document_converter import DocumentConverter
-        _converter = DocumentConverter()
-    doc = _converter.convert(path).document
+
+def _docling(path: str) -> str:
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+
+    # One page at a time keeps memory low on a small server. OCR is off by default:
+    # its models need more memory and a download that often fails.
+    options = PdfPipelineOptions(do_ocr=OCR, ocr_batch_size=1, layout_batch_size=1,
+                                 table_batch_size=1)
+    converter = DocumentConverter(
+        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)})
+    doc = converter.convert(path).document
 
     if len(doc.pages) <= 1:
         return doc.export_to_markdown()
@@ -259,7 +277,7 @@ def ask_claude(prompt: str, token: str, images: Path | None = None) -> str:
     tools = ["--tools", "Read", "--allowedTools", "Read"] if images else ["--tools", ""]
     done = subprocess.run(
         [CLAUDE, "-p", "--model", "haiku", "--strict-mcp-config", *tools],
-        input=prompt, capture_output=True, text=True, timeout=300,
+        input=prompt, capture_output=True, text=True, timeout=600,
         cwd=images or tempfile.gettempdir(), env=env,
     )
     if done.returncode:

@@ -11,6 +11,7 @@
 
 import hashlib
 import html
+import json
 import queue
 import shutil
 import threading
@@ -74,25 +75,53 @@ class TokenAuth:
 
 
 class Jobs:
-    """Uploads wait in inbox/ and are ingested one at a time, in upload order."""
+    """Uploads wait in inbox/ and are ingested one at a time, in upload order.
+
+    Each upload has its own folder with a .job.json beside the file, so uploads still
+    waiting when the server restarts are picked up again. A file that was being
+    ingested when the server stopped twice is given up on, so it cannot stop it again.
+    """
 
     def __init__(self, root: Path, accounts: Accounts):
         self.root, self.accounts = root, accounts
         self.recent = deque(maxlen=100)  # newest first, shown on the upload page
         self._queue = queue.Queue()
+        self._resume()
         threading.Thread(target=self._work, daemon=True).start()
 
     def add(self, path: Path, user: dict, note: str, batch: str) -> None:
-        job = {"file": path.name, "by": user["name"], "status": "waiting"}
+        (path.parent / ".job.json").write_text(json.dumps(
+            {"user_id": user["id"], "note": note, "batch": batch, "tries": 0}))
+        self._put(path, user["name"])
+
+    def _put(self, path: Path, by: str = "") -> None:
+        job = {"file": path.name, "by": by, "status": "waiting"}
         self.recent.appendleft(job)
-        self._queue.put((job, path, user, note, batch))
+        self._queue.put((job, path))
+
+    def _resume(self) -> None:
+        inbox = self.root / "inbox"
+        folders = sorted((d for d in inbox.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime) \
+            if inbox.exists() else []
+        for folder in folders:
+            files = [f for f in folder.iterdir() if f.name != ".job.json"]
+            if files:
+                self._put(files[0])
 
     def _work(self) -> None:
         while True:
-            job, path, user, note, batch = self._queue.get()
-            job["status"] = "processing"
+            job, path = self._queue.get()
             try:
-                meta = ingest.ingest(self.root, path, user["name"], note=note, batch=batch,
+                info, user = self._details(path)
+                job["by"] = user["name"]
+                if info["tries"] >= 2:
+                    raise RuntimeError("the server stopped twice while ingesting it; "
+                                       "upload it again, or split it")
+                info["tries"] += 1
+                (path.parent / ".job.json").write_text(json.dumps(info))
+                job["status"] = "processing"
+                meta = ingest.ingest(self.root, path, user["name"], note=info["note"],
+                                     batch=info["batch"],
                                      token=self.accounts.claude_token(user["id"]))
                 job["status"] = f"done · seq {meta['seq']}"
                 if meta["needs_review"]:
@@ -101,6 +130,17 @@ class Jobs:
                 job["status"] = f"failed: {error}"
             finally:
                 shutil.rmtree(path.parent, ignore_errors=True)
+
+    def _details(self, path: Path) -> tuple[dict, dict]:
+        """The job's settings and its uploader. Uploads from before .job.json existed
+        are counted as the owner's."""
+        file = path.parent / ".job.json"
+        info = json.loads(file.read_text()) if file.exists() else \
+            {"user_id": None, "note": "", "batch": "", "tries": 0}
+        users = self.accounts.users()
+        user = next((u for u in users if u["id"] == info["user_id"]), None) or \
+            next(u for u in users if u["role"] == "owner")
+        return info, user
 
 
 class Portal:

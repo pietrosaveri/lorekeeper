@@ -33,8 +33,9 @@ def init(root: Path) -> None:
     gitignore = root / ".gitignore"
     if not gitignore.exists():  # files waiting in inbox/ are not part of the memory
         gitignore.write_text("inbox/*\n!inbox/.gitkeep\n.DS_Store\n")
-    git(root, "add", "-A")
-    if git(root, "status", "--porcelain"):
+    # only the layout: anything else (say, a half-done ingest) is not committed here
+    git(root, "add", "--", ".gitignore", *TOP_FILES, *(f"{n}/.gitkeep" for n in FOLDERS))
+    if git(root, "diff", "--cached", "--name-only"):
         git(root, "commit", "-q", "-m", "Set up company memory")
 
 

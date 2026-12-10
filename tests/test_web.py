@@ -159,3 +159,42 @@ def test_raw_files_are_served_safely(setup):
     assert response.headers["content-security-policy"] == "sandbox"
     for bad in ["../../etc/passwd", ".git/config", "inbox/.gitkeep"]:
         assert client.get(f"/files/raw?path={bad}").status_code == 404
+
+
+def wait_for_jobs(client, count):
+    for _ in range(100):  # the worker thread ingests in the background
+        jobs = client.get("/jobs").json()
+        if len(jobs) == count and all(j["status"] not in ("waiting", "processing") for j in jobs):
+            return jobs
+        time.sleep(0.1)
+    return jobs
+
+
+def test_waiting_uploads_resume_after_a_restart(setup, tmp_path):
+    client, root, data = setup
+    signup(client, "Pietro", "p@x.it")
+    client.post("/account", data={"action": "claude", "claude_token": "t"})
+
+    # left in inbox/ by a server that stopped: an old upload without .job.json,
+    # and one that was being ingested both times the server stopped
+    (root / "inbox" / "old").mkdir()
+    (root / "inbox" / "old" / "notes.md").write_text("Waiting.")
+    (root / "inbox" / "stuck").mkdir()
+    (root / "inbox" / "stuck" / "huge.md").write_text("Too big.")
+    (root / "inbox" / "stuck" / ".job.json").write_text(
+        '{"user_id": 1, "note": "", "batch": "", "tries": 2}')
+
+    with TestClient(web.create_app(root, data), base_url="http://127.0.0.1") as restarted:
+        restarted.post("/login", data={"email": "p@x.it", "password": "password123"})
+        jobs = {j["file"]: j for j in wait_for_jobs(restarted, 2)}
+    assert jobs["notes.md"]["status"] == "done · seq 1" and jobs["notes.md"]["by"] == "Pietro"
+    assert jobs["huge.md"]["status"].startswith("failed: the server stopped twice")
+    assert "Pietro" in memory.history(root, "knowledge/notes.md")
+    assert [p.name for p in (root / "inbox").iterdir()] == [".gitkeep"]
+
+
+def test_setup_commits_only_the_layout(setup):
+    _, root, _ = setup
+    (root / "raw" / "half-done.pdf").write_bytes(b"%PDF-1.4")  # an ingest that was cut off
+    memory.init(root)  # what a restart does
+    assert "half-done" not in memory.git(root, "ls-files")

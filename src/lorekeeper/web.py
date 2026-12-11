@@ -13,13 +13,16 @@ import hashlib
 import html
 import json
 import queue
+import re
 import shutil
 import threading
+import time
 import uuid
 from collections import deque
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
+from markdown_it import MarkdownIt
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -241,7 +244,7 @@ class Portal:
                 file you upload is written with your own Claude plan.</p>
                 <p><a href="/account">Go to Account → Your Claude login</a></p>""", user)
 
-        error = ""
+        error, sent = "", 0
         if request.method == "POST":
             form = await request.form()
             files = sorted((f for f in form.getlist("files") if getattr(f, "filename", "")),
@@ -256,29 +259,37 @@ class Portal:
                     shutil.rmtree(folder)
                     error += f"{name} is larger than {MAX_UPLOAD_MB} MB. "
                     continue
-                self.jobs.add(folder / name, user, form.get("note", ""),
-                              "initial" if form.get("initial") else "")
+                self.jobs.add(folder / name, user, form.get("note", ""), "")
+                sent += 1
             if not error:
-                return RedirectResponse("/upload", 303)
+                return RedirectResponse(f"/upload?sent={sent}", 303)
 
+        sent = sent or int(request.query_params.get("sent", "0") or 0)
+        notice = alert(error)
+        if sent:
+            notice += (f"<p class=ok>{sent} file{'s' if sent != 1 else ''} uploaded. Each one is "
+                       "read and summarised in turn, then appears in Files.</p>")
         return page("Upload", f"""
-            {alert(error)}
-            <form method=post enctype=multipart/form-data>
+            {notice}
+            <form method=post enctype=multipart/form-data class=upload>
               <label id=zone class=zone>
                 <input id=files name=files type=file multiple hidden>
-                <b>Drop files here</b> or click to choose
-                <pre id=chosen></pre>
+                <b>Drop files here</b>
+                <span>or click to choose them</span>
+                <span class=hint>Any document, spreadsheet, slide deck, image or text file,
+                  up to {MAX_UPLOAD_MB} MB each.</span>
+                <ul id=chosen></ul>
               </label>
-              <label>Note (optional)
+              <label>Note for Claude (optional)
+                <span class=hint>Anything that helps place these files, applied to all of them.</span>
                 <input name=note placeholder="e.g. this replaces the old price list; older than the 2024 contract">
               </label>
-              <label class=check><input name=initial type=checkbox> First big upload: files are
-                named in order (001_, 002_ ...), oldest first</label>
-              <button>Upload</button>
+              <div class=row>
+                <button id=send disabled>Upload</button>
+                <a class="button secondary" href="/files">Go to files</a>
+              </div>
             </form>
-            <h2>Recent uploads</h2>
-            <table><thead><tr><th>File</th><th>By</th><th>Status</th></tr></thead>
-              <tbody id=jobs></tbody></table>
+            <div id=status></div>
             <script>{UPLOAD_JS}</script>""", user)
 
     async def job_list(self, request: Request):
@@ -293,54 +304,109 @@ class Portal:
         if not user:
             return RedirectResponse("/login", 303)
 
-        new_token = ""
+        new_token, notice = "", ""
         if request.method == "POST":
             form = await request.form()
             action = form.get("action")
             if action == "token":
                 new_token = self.accounts.new_mcp_token(user["id"])
             elif action == "claude":
-                self.accounts.set_claude_token(user["id"], form.get("claude_token", ""))
+                if form.get("claude_token", "").strip():
+                    self.accounts.set_claude_token(user["id"], form.get("claude_token", ""))
+                    notice = "<p class=ok>Your Claude account is linked. You can upload now.</p>"
+                else:
+                    notice = alert("Paste your Claude token in the box first.")
+            elif action == "claude_remove":
+                self.accounts.set_claude_token(user["id"], "")
+                notice = "<p class=ok>Your Claude token was removed.</p>"
             user = self.user(request)
 
+        # Step 1: the Claude token that pays for upload summaries
+        if user["claude_token"]:
+            claude_box = f"""
+              <p class=ok>✓ Linked. You can upload files.</p>
+              <form method=post class=row
+                    onsubmit="return confirm('Remove your Claude token? You will not be able to upload until you link it again.')">
+                <input type=hidden name=action value=claude_remove>
+                <span>Your token: <code>{e(mask(self.accounts.claude_token(user['id'])))}</code></span>
+                <button class=small>Remove</button>
+              </form>"""
+        else:
+            claude_box = """
+              <p class=error>Not linked yet: you cannot upload until you do this.</p>
+              <ol>
+                <li>On your computer, open the <b>Terminal</b> app.</li>
+                <li>Type <code>claude setup-token</code> and press Enter.</li>
+                <li>A browser page opens: log in to Claude and approve.</li>
+                <li>Back in the Terminal, copy the long code that starts with <code>sk-ant-</code>
+                    and paste it below.</li>
+              </ol>
+              <p class=hint>If the Terminal answers "command not found", Claude Code is not
+                 installed on this computer: ask whoever set up Lorekeeper to help.</p>
+              <form method=post><input type=hidden name=action value=claude>
+                <label>Your Claude token
+                  <input name=claude_token type=password autocomplete=off required
+                         placeholder="sk-ant-..."></label>
+                <button>Link my Claude account</button></form>"""
+
+        # Step 2: the personal key that lets Claude read the memory
         mcp_url = f"{request.base_url}mcp"
         if new_token:
-            token_box = f"""
-              <p class=ok>Your new token. Copy it now: it is shown only once.
-                 Any earlier token no longer works.</p>
-              <pre>{e(new_token)}</pre>
-              <p><b>Claude Code</b>: run in a terminal</p>
-              <pre>claude mcp add --transport http lorekeeper {e(mcp_url)} --header "Authorization: Bearer {e(new_token)}"</pre>
-              <p><b>Claude app</b> (web, desktop, phone): add a custom connector with this URL.
-                 It works once the server is online with HTTPS.</p>
-              <pre>{e(mcp_url)}?token={e(new_token)}</pre>"""
+            key_box = f"""
+              <p class=ok>Here is your new access key. Copy what you need now: for your
+                 safety it is shown only this once.</p>
+              <h3>In the Claude app (web, desktop or phone)</h3>
+              <ol>
+                <li>Open <b>Settings → Connectors</b> and choose <b>Add custom connector</b>.</li>
+                <li>Name it <b>Lorekeeper</b>, paste this address as the URL, and save.</li>
+              </ol>
+              <div class=copy><pre>{e(mcp_url)}?token={e(new_token)}</pre>
+                <button type=button class=small data-copy>Copy</button></div>
+              <h3>In Claude Code (for developers)</h3>
+              <p>Run this in a terminal:</p>
+              <div class=copy><pre>claude mcp add --transport http lorekeeper {e(mcp_url)} --header "Authorization: Bearer {e(new_token)}"</pre>
+                <button type=button class=small data-copy>Copy</button></div>
+              <p class=hint>Any key you made before no longer works.</p>"""
+        elif user["mcp_token"]:
+            key_box = """
+              <p class=ok>✓ You have an access key.</p>
+              <p>It was shown only once, when you made it. If you lost it, or want to connect
+                 Claude again, make a new one: the old one stops working.</p>
+              <form method=post onsubmit="return confirm('Make a new access key? The old one stops working, so Claude will lose access until you add the new one.')">
+                <input type=hidden name=action value=token>
+                <button>Make a new access key</button></form>"""
         else:
-            state = "You have a token." if user["mcp_token"] else "You have no token yet."
-            token_box = f"<p>{state} Creating a new one replaces the old one.</p>"
+            key_box = """
+              <p>You have no access key yet.</p>
+              <form method=post><input type=hidden name=action value=token>
+                <button>Make my access key</button></form>"""
 
-        claude_state = ("Linked: summaries of your uploads use your Claude plan."
-                        if user["claude_token"] else
-                        "Not linked: you cannot upload until you link it, because the "
-                        "summary of each file you upload uses your own Claude plan.")
         return page("Account", f"""
-            <p>{e(user['name'])} · {e(user['email'])} · {e(user['role'])}</p>
-            <h2>Connect Claude</h2>
-            {token_box}
-            <form method=post><input type=hidden name=action value=token>
-              <button>Create a new token</button></form>
-            <h2>Your Claude login</h2>
-            <p>{claude_state}</p>
-            <form method=post><input type=hidden name=action value=claude>
-              <label><span>Run <code>claude setup-token</code> in a terminal and paste the token
-                (leave empty to unlink)</span>
-                <input name=claude_token type=password autocomplete=off></label>
-              <button>Save</button></form>""", user)
+            {notice}
+            <p>Signed in as <b>{e(user['name'])}</b> · {e(user['email'])} ·
+               {"Owner" if user['role'] == "owner" else "Member"}</p>
+            <section class=card>
+              <h2>1. Link your Claude account</h2>
+              <p>Every file you upload is read and summarised by Claude, using your own Claude
+                 plan. This is why your Claude account must be linked before you upload.</p>
+              {claude_box}
+            </section>
+            <section class=card>
+              <h2>2. Let Claude use the company memory</h2>
+              <p>This lets Claude search and read the company's documents when you ask it
+                 something. It needs a personal access key. Keep the key private: anyone who
+                 has it can read the company memory.</p>
+              {key_box}
+            </section>
+            <script>{COPY_JS}</script>""", user)
 
     # --- files --------------------------------------------------------------------
 
     async def files(self, request: Request):
-        """Browse the memory. The owner can also correct text files; each save is a
-        commit under their name, so it shows in the history and can be undone."""
+        """Browse the memory like Finder's column view: one column per folder on the
+        path, and a preview of the selected file. The owner can also correct text
+        files; each save is a commit under their name, so it shows in the history
+        and can be undone."""
         user = self.user(request)
         if not user:
             return RedirectResponse("/login", 303)
@@ -350,9 +416,9 @@ class Portal:
         except ValueError:
             path = None
         if path is None or not path.exists() or (rel.split("/")[0] == "inbox"):
-            return page("Files", "<p class=error>Not found.</p>", user)
+            return page("Files", alert("Not found.") + self.browser("", self.root, ""), user, wide=True)
         if path.is_dir():
-            return page("Files", crumbs(rel) + self.listing(path, rel), user)
+            return page("Files", self.browser(rel, path, ""), user, wide=True)
 
         notice, draft = "", None
         can_edit = user["role"] == "owner" and memory.editable(self.root, rel)
@@ -371,71 +437,107 @@ class Portal:
                     notice = alert(str(problem))
 
         editing = can_edit and (draft is not None or request.query_params.get("edit"))
-        return page(path.name, crumbs(rel) + notice
-                    + self.file_view(path, rel, can_edit, editing, draft), user)
+        source = request.query_params.get("view") == "text"
+        pane = notice + self.file_view(path, rel, can_edit, editing, draft, source)
+        return page("Files", self.browser(rel, path, pane), user, wide=True)
 
-    def listing(self, folder: Path, rel: str) -> str:
+    def browser(self, rel: str, path: Path, pane: str) -> str:
+        """The columns of every folder from the root down to `path`, then `pane`."""
+        parts = [p for p in rel.split("/") if p]
+        depth = len(parts) + (1 if path.is_dir() else 0)
+        columns = "".join(
+            self.column("/".join(parts[:i]), parts[i] if i < len(parts) else "")
+            for i in range(depth))
+        pane = f"<div class=pane>{pane}</div>" if pane else ""
+        return (crumbs(rel) + f"<div class=browser>{columns}{pane}</div>"
+                + f"<script>{FILES_JS}</script>")
+
+    def column(self, rel: str, selected: str) -> str:
+        folder = self.root / rel
         rows = []
         entries = sorted(folder.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
         for entry in entries:
             if entry.name.startswith(".") or (not rel and entry.name == "inbox"):
                 continue
             target = f"{rel}/{entry.name}".strip("/")
-            details = ""
-            if entry.is_dir():
-                details = f"{sum(1 for p in entry.iterdir() if not p.name.startswith('.'))} items"
-            elif entry.suffix == ".md":
-                meta, _ = memory.split_frontmatter(entry.read_text(errors="replace"))
-                bits = [meta.get("title"), meta.get("status"),
-                        f"seq {meta['seq']}" if "seq" in meta else None,
-                        "needs review" if meta.get("needs_review") else None]
-                details = " · ".join(e(str(b)) for b in bits if b)
-            else:
-                details = f"{entry.stat().st_size / 1024:,.0f} KB"
-            name = e(entry.name) + ("/" if entry.is_dir() else "")
-            rows.append(f'<tr><td><a href="/files?path={quote(target)}">{name}</a></td>'
-                        f"<td>{details}</td></tr>")
-        return ("<table><thead><tr><th>Name</th><th>Details</th></tr></thead><tbody>"
-                + ("".join(rows) or "<tr><td colspan=2>Empty.</td></tr>") + "</tbody></table>")
+            classes = ["sel" if entry.name == selected else "", "dir" if entry.is_dir() else ""]
+            details, warn = describe(entry)
+            if warn:
+                classes.append("warn")
+            rows.append(f'<a class="{" ".join(c for c in classes if c)}" '
+                        f'href="/files?path={quote(target)}" title="{details}">'
+                        f'<span>{e(entry.name)}</span>{"<i>›</i>" if entry.is_dir() else ""}</a>')
+        return f'<div class=col>{"".join(rows) or "<p class=hint>Empty</p>"}</div>'
 
-    def file_view(self, path: Path, rel: str, can_edit: bool, editing: bool, draft) -> str:
+    def file_view(self, path: Path, rel: str, can_edit: bool, editing: bool, draft,
+                  source: bool = False) -> str:
+        here = f"/files?path={quote(rel)}"
         raw = f"/files/raw?path={quote(rel)}"
-        parts = []
-        if path.suffix.lower() in media.IMAGE_TYPES:
-            parts.append(f'<p><a href="{raw}"><img src="{raw}" class=page alt=""></a></p>')
-        elif path.suffix in memory.TEXT_TYPES:
-            text = path.read_text(errors="replace")
-            if editing:
-                parts.append(f"""
-                  <form method=post>
-                    <input type=hidden name=seen value={digest(path)}>
-                    <textarea name=text rows=28 spellcheck=false>{e(draft if draft is not None else text)}</textarea>
-                    <p class=hint>Saving commits the file under your name; it keeps its seq,
-                       because a correction is not a newer document.</p>
-                    <div class=row><button>Save</button>
-                      <a href="/files?path={quote(rel)}">Cancel</a></div>
-                  </form>""")
-            else:
-                if can_edit:
-                    parts.append(f'<p><a class=button href="/files?path={quote(rel)}&edit=1">Edit</a></p>')
-                parts.append(f"<pre class=file>{e(text)}</pre>")
-            meta, _ = memory.split_frontmatter(text) if path.suffix == ".md" else ({}, "")
-            if meta.get("original"):
-                parts.append(f'<p>Original: <a href="/files/raw?path={quote(meta["original"])}">'
-                             f'{e(meta["original"])}</a></p>')
-            if meta.get("pages") and not editing:
-                pages = sorted((self.root / meta["pages"]).glob("page-*.png"))
-                thumbs = "".join(
-                    f'<a href="/files/raw?path={quote(meta["pages"] + "/" + p.name)}">'
-                    f'<img src="/files/raw?path={quote(meta["pages"] + "/" + p.name)}" '
-                    f'loading=lazy alt="{e(p.name)}"></a>' for p in pages)
-                parts.append(f"<h2>Pages</h2><div class=thumbs>{thumbs}</div>")
+        kind = path.suffix.lower()
+        inline = kind in media.IMAGE_TYPES or kind == ".pdf"
+        text = path.read_text(errors="replace") if kind in memory.TEXT_TYPES else None
+        try:
+            meta, body = memory.split_frontmatter(text) if kind == ".md" else ({}, text)
+        except Exception:
+            meta, body = {}, text
+
+        actions = [] if editing else \
+            [f'<a class="button secondary" href="{raw}" target=_blank>Open in new tab</a>'
+             if inline else f'<a class="button secondary" href="{raw}">Download</a>']
+        if can_edit and not editing:
+            actions.insert(0, f'<a class=button href="{here}&edit=1">Edit</a>')
+        if kind == ".md" and not editing:
+            actions.append(f'<a href="{here}">Formatted</a>' if source
+                           else f'<a href="{here}&view=text">Show plain text</a>')
+        modified = time.strftime("%d %b %Y %H:%M", time.localtime(path.stat().st_mtime))
+        parts = [f"""<div class=pane-head><h2>{e(path.name)}</h2>
+                       <p class=hint>{size(path.stat().st_size)} · changed {modified}</p>
+                       {f"<div class=row>{''.join(actions)}</div>" if actions else ""}</div>"""]
+
+        info = []
+        for key in ("title", "summary", "status", "seq", "date"):
+            if meta.get(key) not in (None, ""):
+                info.append(f"<tr><th>{key.capitalize()}</th><td>{e(str(meta[key]))}</td></tr>")
+        if meta.get("needs_review"):
+            notes = "; ".join(str(n) for n in meta.get("review_notes") or [])
+            info.append(f"<tr><th>Needs review</th><td class=error>{e(notes or 'yes')}</td></tr>")
+        if meta.get("original"):
+            info.append(f'<tr><th>Original</th><td><a href="/files?path={quote(meta["original"])}">'
+                        f'{e(meta["original"])}</a></td></tr>')
+        if info and not editing:
+            parts.append(f"<table class=meta>{''.join(info)}</table>")
+
+        if editing:
+            parts.append(f"""
+              <form method=post>
+                <input type=hidden name=seen value={digest(path)}>
+                <div class=row><button>Save</button><a href="{here}">Cancel</a></div>
+                <p class=hint>Saving commits the file under your name; it keeps its seq,
+                   because a correction is not a newer document.</p>
+                <textarea name=text rows=30 spellcheck=false>{e(draft if draft is not None else text)}</textarea>
+              </form>""")
+        elif kind in media.IMAGE_TYPES:
+            parts.append(f'<img src="{raw}" class=preview alt="">')
+        elif kind == ".pdf":
+            parts.append(f'<iframe src="{raw}" class=pdf title="{e(path.name)}"></iframe>')
+        elif kind == ".md" and not source:
+            parts.append(f"<div class=md>{render_markdown(body)}</div>")
+        elif text is not None:
+            parts.append(f"<pre class=file>{e(text)}</pre>")
         else:
-            parts.append(f'<p><a class=button href="{raw}">Open {e(path.name)}</a></p>')
+            parts.append("<p class=hint>No preview for this kind of file.</p>")
+
+        if meta.get("pages") and not editing:
+            pages = sorted((self.root / meta["pages"]).glob("page-*.png"))
+            thumbs = "".join(
+                f'<a href="/files?path={quote(meta["pages"] + "/" + p.name)}">'
+                f'<img src="/files/raw?path={quote(meta["pages"] + "/" + p.name)}" '
+                f'loading=lazy alt="{e(p.name)}"></a>' for p in pages)
+            parts.append(f"<h3>Pages</h3><div class=thumbs>{thumbs}</div>")
 
         if not editing:
             log = memory.history(self.root, rel, limit=20)
-            parts.append(f"<h2>History</h2><pre>{e(log)}</pre>")
+            parts.append(f"<details><summary>History</summary><pre>{e(log)}</pre></details>")
         return "".join(parts)
 
     async def raw_file(self, request: Request):
@@ -506,17 +608,19 @@ async def save(upload, path: Path) -> bool:
 
 # --- HTML -------------------------------------------------------------------------
 
-def page(title: str, body: str, user: dict | None = None) -> HTMLResponse:
+def page(title: str, body: str, user: dict | None = None, wide: bool = False) -> HTMLResponse:
     nav = ""
     if user:
         admin = '<a href="/admin">People</a>' if user["role"] == "owner" else ""
         nav = f"""<nav><a href="/upload">Upload</a><a href="/files">Files</a>
                   <a href="/account">Account</a>{admin}
-                  <form method=post action=/logout><button class=link>Log out</button></form></nav>"""
+                  <form method=post action=/logout onsubmit="return confirm('Log out of Lorekeeper?')">
+                    <button class=link>Log out</button></form></nav>"""
     return HTMLResponse(f"""<!doctype html>
 <html><head><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1">
 <title>{e(title)} · Lorekeeper</title><style>{CSS}</style></head>
-<body><header><b>Lorekeeper</b>{nav}</header><main><h1>{e(title)}</h1>{body}</main></body></html>""")
+<body><header><b>Lorekeeper</b>{nav}</header>
+<main{" class=wide" if wide else ""}><h1>{e(title)}</h1>{body}</main></body></html>""")
 
 
 def digest(path: Path) -> str:
@@ -529,6 +633,45 @@ def crumbs(rel: str) -> str:
         so_far = f"{so_far}/{part}".strip("/")
         links.append(f'<a href="/files?path={quote(so_far)}">{e(part)}</a>')
     return f'<p class=crumbs>{" / ".join(links)}</p>'
+
+
+def describe(entry: Path) -> tuple[str, bool]:
+    """A one-line description of a file or folder for its tooltip, and whether
+    it needs review."""
+    if entry.is_dir():
+        return f"{sum(1 for p in entry.iterdir() if not p.name.startswith('.'))} items", False
+    if entry.suffix == ".md":
+        try:
+            meta, _ = memory.split_frontmatter(entry.read_text(errors="replace"))
+        except Exception:
+            meta = {}
+        bits = [meta.get("title"), meta.get("status"),
+                f"seq {meta['seq']}" if "seq" in meta else None,
+                "needs review" if meta.get("needs_review") else None]
+        return " · ".join(e(str(b)) for b in bits if b) or size(entry.stat().st_size), \
+            bool(meta.get("needs_review"))
+    return size(entry.stat().st_size), False
+
+
+def size(bytes_: int) -> str:
+    if bytes_ < 1024:
+        return f"{bytes_} bytes"
+    return f"{bytes_ / 1024:,.0f} KB" if bytes_ < 1 << 20 else f"{bytes_ / (1 << 20):,.1f} MB"
+
+
+# Raw HTML in documents is shown as text, and pictures are not fetched from elsewhere.
+MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"]).disable("image")
+
+
+def render_markdown(text: str) -> str:
+    text = re.sub(r"<!--\s*page\s+(\d+)\s*-->", r"\n\n---\n\n*Page \1*\n\n", text)
+    text = re.sub(r"<!--\s*image\s*-->", "*[picture]*", text)
+    return MARKDOWN.render(text)
+
+
+def mask(secret: str) -> str:
+    """Enough of a secret to recognise it, not to use it."""
+    return f"{secret[:6]}…{secret[-4:]}" if len(secret) > 16 else "••••••"
 
 
 def alert(message: str) -> str:
@@ -575,6 +718,47 @@ a.button { display: inline-block; padding: 8px 16px; border-radius: 6px; backgro
 img.page { max-width: 100%; border: 1px solid #e5e5e5; }
 .thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
 .thumbs img { width: 100%; border: 1px solid #e5e5e5; }
+h3 { font-size: 15px; margin: 20px 0 8px; }
+a.button.secondary { background: #fff; color: #1d1d1f; border: 1px solid #ccc; padding: 7px 15px; }
+button:disabled { background: #bbb; cursor: default; }
+.card { background: #fff; border: 1px solid #e5e5e5; border-radius: 10px; padding: 4px 20px 16px; margin: 20px 0; }
+.card h2 { margin-top: 16px; }
+ol { padding-left: 20px; } li { margin: 4px 0; }
+.copy { display: flex; gap: 8px; align-items: flex-start; }
+.copy pre { flex: 1; margin: 0; }
+form.row { display: flex; }
+/* upload */
+form.upload { gap: 16px; }
+.zone { min-height: 300px; display: flex; flex-direction: column; justify-content: center;
+        align-items: center; gap: 6px; font-size: 17px; }
+.zone b { font-size: 22px; }
+#chosen { list-style: none; padding: 0; margin: 12px 0 0; font-size: 14px; text-align: left;
+          max-height: 240px; overflow: auto; width: 100%; max-width: 520px; }
+#status p { margin: 6px 0; }
+/* files: Finder-like column view */
+main.wide { max-width: none; margin: 16px 0; }
+main.wide h1 { margin: 0 0 4px; }
+.browser { display: flex; height: calc(100vh - 160px); min-height: 400px; overflow-x: auto;
+           background: #fff; border: 1px solid #e5e5e5; border-radius: 8px; }
+.col { flex: 0 0 240px; overflow-y: auto; border-right: 1px solid #e5e5e5; padding: 4px 0; }
+.col a { display: flex; justify-content: space-between; gap: 6px; padding: 3px 12px;
+         color: #1d1d1f; font-size: 14px; white-space: nowrap; }
+.col a span { overflow: hidden; text-overflow: ellipsis; }
+.col a i { font-style: normal; color: #999; }
+.col a:hover { background: #f0f0f0; }
+.col a.warn span { color: #b3261e; }
+.col a.sel, .col a.sel span, .col a.sel i { background: #0b57d0; color: #fff; }
+.col .hint { padding: 3px 12px; }
+.pane { flex: 1 0 520px; overflow-y: auto; padding: 12px 20px; }
+.pane-head h2 { margin: 4px 0 0; overflow-wrap: anywhere; }
+.pane-head .hint { margin: 2px 0 10px; }
+.pane form { margin: 0; }
+table.meta { margin: 12px 0; } table.meta th { width: 110px; color: #666; font-weight: 500; }
+img.preview { max-width: 100%; border: 1px solid #e5e5e5; margin-top: 12px; }
+iframe.pdf { width: 100%; height: calc(100vh - 330px); min-height: 400px; border: 1px solid #e5e5e5; margin-top: 12px; }
+.md { margin-top: 12px; overflow-wrap: anywhere; }
+.md pre { overflow-x: auto; } .md hr { border: 0; border-top: 1px solid #e5e5e5; }
+details { margin-top: 20px; } summary { cursor: pointer; color: #666; }
 """
 
 UPLOAD_JS = """
@@ -584,19 +768,41 @@ zone.ondragleave = () => zone.classList.remove('over');
 zone.ondrop = ev => { ev.preventDefault(); zone.classList.remove('over');
                       input.files = ev.dataTransfer.files; show(); };
 input.onchange = show;
-function show() {
-  document.getElementById('chosen').textContent = [...input.files].map(f => f.name).sort().join('\\n');
-}
 function esc(text) { const d = document.createElement('div'); d.textContent = text; return d.innerHTML; }
+function size(bytes) { return bytes < 1 << 20 ? Math.ceil(bytes / 1024) + ' KB'
+                                             : (bytes / (1 << 20)).toFixed(1) + ' MB'; }
+function show() {
+  const files = [...input.files].sort((a, b) => a.name.localeCompare(b.name));
+  document.getElementById('chosen').innerHTML = files.length
+    ? `<li><b>${files.length} file${files.length > 1 ? 's' : ''} chosen</b></li>` +
+      files.map(f => `<li>${esc(f.name)} <span class=hint>${size(f.size)}</span></li>`).join('')
+    : '';
+  document.getElementById('send').disabled = !files.length;
+}
 async function poll() {
   const response = await fetch('/jobs');
   if (response.ok) {
     const jobs = await response.json();
-    document.getElementById('jobs').innerHTML = jobs.map(j =>
-      `<tr><td>${esc(j.file)}</td><td>${esc(j.by)}</td><td>${esc(j.status)}</td></tr>`).join('')
-      || '<tr><td colspan=3>Nothing uploaded since the server started.</td></tr>';
+    const busy = jobs.filter(j => j.status === 'waiting' || j.status === 'processing').length;
+    const failed = jobs.filter(j => j.status.startsWith('failed'));
+    document.getElementById('status').innerHTML =
+      (busy ? `<p>${busy} file${busy > 1 ? 's are' : ' is'} still being processed.</p>` : '') +
+      failed.map(j => `<p class=error>${esc(j.file)} could not be added: ${esc(j.status.slice(8))}</p>`).join('');
   }
   setTimeout(poll, 3000);
 }
 poll();
+"""
+
+FILES_JS = """
+const browser = document.querySelector('.browser');
+if (browser) browser.scrollLeft = browser.scrollWidth;
+document.querySelectorAll('.col a.sel').forEach(a => a.scrollIntoView({block: 'nearest', inline: 'nearest'}));
+"""
+
+COPY_JS = """
+document.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
+  await navigator.clipboard.writeText(b.previousElementSibling.textContent);
+  b.textContent = 'Copied';
+});
 """

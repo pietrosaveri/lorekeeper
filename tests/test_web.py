@@ -82,6 +82,7 @@ def test_upload_is_ingested_with_the_uploaders_name(setup):
     assert (root / "knowledge" / "a.md").exists() and (root / "raw" / "b.md").exists()
     assert "Pietro" in memory.history(root, "knowledge/a.md")
     assert [p.name for p in (root / "inbox").iterdir()] == [".gitkeep"]
+    assert "2 files uploaded" in client.get("/upload?sent=2").text
 
 
 def test_mcp_needs_a_valid_personal_token(setup):
@@ -109,6 +110,21 @@ def test_claude_token_is_stored_encrypted(setup):
     assert "Linked" in client.get("/account").text
 
 
+def test_claude_token_is_shown_masked_and_removed_only_on_purpose(setup):
+    client, _, _ = setup
+    signup(client, "Pietro", "p@x.it")
+    client.post("/account", data={"action": "claude", "claude_token": "sk-ant-oat01-abcdefghijklmnop-wxyz"})
+    page = client.get("/account").text
+    assert "sk-ant…wxyz" in page and "abcdefghijklmnop" not in page
+
+    empty = client.post("/account", data={"action": "claude", "claude_token": "  "}).text
+    assert "Paste your Claude token" in empty and "sk-ant…wxyz" in empty  # still linked
+
+    client.post("/account", data={"action": "claude_remove"})
+    assert "Not linked yet" in client.get("/account").text
+    assert "Link your Claude login before uploading" in client.get("/upload").text
+
+
 def test_files_browse_view_and_owner_edit(setup):
     owner, root, _ = setup
     signup(owner, "Pietro", "p@x.it")
@@ -132,6 +148,26 @@ def test_files_browse_view_and_owner_edit(setup):
     bad = owner.post("/files?path=knowledge/prices.md",
                      data={"text": "---\ntitle: [oops\n---\n", "seen": web.digest(root / "knowledge/prices.md")}).text
     assert "not valid YAML" in bad
+
+
+def test_files_column_view_and_previews(setup):
+    owner, root, _ = setup
+    signup(owner, "Pietro", "p@x.it")
+    memory.write_note(root, "knowledge/prices.md", "# Prices\n\n<!-- page 2 -->\n<script>x</script> **Pro**",
+                      "Anna", "Prices.")
+    (root / "raw" / "deck.pdf").write_bytes(b"%PDF-1.4")
+    (root / "raw" / "logo.png").write_bytes(b"png")
+
+    view = owner.get("/files?path=knowledge/prices.md").text
+    assert view.count("class=col>") == 2  # the root column and knowledge/
+    assert 'class="sel dir"' in view and 'class="sel"' in view  # the path is highlighted
+    assert "<h1>Prices</h1>" in view and "<strong>Pro</strong>" in view and "Page 2" in view
+    assert "<script>x</script>" not in view  # raw HTML in documents stays text
+    assert "&lt;script&gt;" in owner.get("/files?path=knowledge/prices.md&view=text").text
+
+    assert '<iframe src="/files/raw?path=raw/deck.pdf"' in owner.get("/files?path=raw/deck.pdf").text
+    assert '<img src="/files/raw?path=raw/logo.png"' in owner.get("/files?path=raw/logo.png").text
+    assert owner.get("/files?path=raw").text.count("class=col>") == 2  # a folder: its contents, no preview
 
 
 def test_members_and_originals_cannot_be_edited(setup):

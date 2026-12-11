@@ -1,10 +1,13 @@
 """The memory folder: layout, safe paths, frontmatter, seq numbers and git."""
 
+import base64
 import fcntl
+import logging
 import os
 import re
 import shutil
 import subprocess
+import threading
 import unicodedata
 from contextlib import contextmanager
 from datetime import date
@@ -209,9 +212,78 @@ def git(root: Path, *args: str, author: str = "") -> str:
 
 
 def commit(root: Path, paths: list[str], message: str, user: str) -> None:
-    """Commit the given paths, or every change when paths is empty."""
+    """Commit the given paths, or every change when paths is empty, then push."""
     git(root, "add", "-A", "--", *(paths or ["."]))
     git(root, "commit", "-q", "-m", message, author=user)
+    push_soon(root)
+
+
+# --- mirror to GitHub ---------------------------------------------------------
+#
+# With LOREKEEPER_REMOTE (an https URL) and LOREKEEPER_GITHUB_TOKEN set, every
+# commit is pushed there in the background: a failed push (GitHub down, no
+# network) never fails an upload, and the next commit or restart pushes it all.
+
+REMOTE = os.environ.get("LOREKEEPER_REMOTE", "")
+TOKEN_VAR = "LOREKEEPER_GITHUB_TOKEN"
+log = logging.getLogger("lorekeeper.push")
+_push_lock = threading.Lock()
+_pushing: set[Path] = set()  # roots with a push running
+_again: set[Path] = set()    # roots committed to while their push ran
+
+
+def set_remote(root: Path, url: str = "") -> None:
+    """Point `origin` at `url` (default LOREKEEPER_REMOTE); no URL, no mirror."""
+    url = url or REMOTE
+    if not url:
+        return
+    if "origin" in git(root, "remote").split():
+        git(root, "remote", "set-url", "origin", url)
+    else:
+        git(root, "remote", "add", "origin", url)
+
+
+def push(root: Path) -> None:
+    """Push the current branch to origin. The token goes in through the
+    environment, so it is never written to .git/config or shown in `ps`."""
+    env = os.environ.copy()
+    token = env.pop(TOKEN_VAR, "")
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
+                "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}"}
+    env |= {"GIT_TERMINAL_PROMPT": "0"}
+    done = subprocess.run(["git", "push", "-q", "origin", "HEAD"], cwd=root,
+                          capture_output=True, text=True, env=env, timeout=300)
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip() or "git push failed")
+
+
+def push_soon(root: Path) -> None:
+    """Push in the background if origin is set. Commits made during a push are
+    sent by one more push right after it, never by pushes running side by side."""
+    root = root.resolve()
+    if "origin" not in git(root, "remote").split():
+        return
+    with _push_lock:
+        if root in _pushing:
+            _again.add(root)
+            return
+        _pushing.add(root)
+    threading.Thread(target=_push_loop, args=(root,), name="lorekeeper-push").start()
+
+
+def _push_loop(root: Path) -> None:
+    while True:
+        try:
+            push(root)
+        except Exception as error:
+            log.warning("push to GitHub failed, will retry on the next commit: %s", error)
+        with _push_lock:
+            if root not in _again:
+                _pushing.discard(root)
+                return
+            _again.discard(root)
 
 
 def history(root: Path, path: str = "", rev: str = "", limit: int = 20) -> str:

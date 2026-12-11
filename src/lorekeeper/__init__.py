@@ -63,6 +63,8 @@ def main() -> None:
         if not args.data:
             parser.error("--http needs --data, the folder where accounts are kept")
         memory.init(args.root)  # creates the layout on first start; changes nothing after
+        memory.set_remote(args.root)  # LOREKEEPER_REMOTE: mirror every commit to GitHub
+        memory.push_soon(args.root)   # sends anything a failed push left behind
         app = web.create_app(args.root, args.data, args.host, args.allowed_hosts)
         uvicorn.run(app, host=args.host, port=args.port)
     else:

@@ -45,6 +45,9 @@ services:
       GIT_AUTHOR_EMAIL: lorekeeper@localhost
       GIT_COMMITTER_NAME: Lorekeeper
       GIT_COMMITTER_EMAIL: lorekeeper@localhost
+      # Optional mirror: every commit is also pushed to this private GitHub repo
+      LOREKEEPER_REMOTE: ${LOREKEEPER_REMOTE:-}
+      LOREKEEPER_GITHUB_TOKEN: ${LOREKEEPER_GITHUB_TOKEN:-}
 
     labels:
       # Local hostname (internal CA)

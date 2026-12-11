@@ -97,7 +97,7 @@ def ingest(root: Path, file: Path, user: str, note: str = "", batch: str = "",
         (root / knowledge).write_text(memory.join_frontmatter(meta, text))
 
         # 8. commit
-        memory.commit(root, [], f"seq {seq}: Ingest {file.name}", user)
+        memory.commit(root, [], f"seq {seq}: Upload {file.name} - {user}", user)
     return meta
 
 
@@ -274,7 +274,8 @@ def ask_claude(prompt: str, token: str, images: Path | None = None) -> str:
     """
     if not token:
         raise RuntimeError("the uploader has not linked a Claude login")
-    env = os.environ | {"CLAUDE_CODE_OAUTH_TOKEN": token}
+    env = {k: v for k, v in os.environ.items() if k != memory.TOKEN_VAR}
+    env["CLAUDE_CODE_OAUTH_TOKEN"] = token  # the GitHub token stays out of Claude's reach
     tools = ["--tools", "Read", "--allowedTools", "Read"] if images else ["--tools", ""]
     done = subprocess.run(
         [CLAUDE, "-p", "--model", MODEL, "--strict-mcp-config", *tools],

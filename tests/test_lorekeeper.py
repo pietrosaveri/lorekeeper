@@ -94,3 +94,23 @@ def test_write_note_only_under_knowledge(root):
 def test_history_refuses_option_revs(root):
     with pytest.raises(ValueError):
         memory.history(root, "TIMELINE.md", "--output=/tmp/x")
+
+
+# --- mirror to GitHub ---------------------------------------------------------
+
+def test_commits_are_pushed_to_the_remote(root, tmp_path):
+    import threading
+    remote = tmp_path.parent / f"{tmp_path.name}-remote.git"
+    memory.git(tmp_path.parent, "init", "-q", "--bare", str(remote))
+    memory.set_remote(root, str(remote))
+    memory.write_note(root, "knowledge/a.md", "one", "Anna")
+    memory.write_note(root, "knowledge/b.md", "two", "Bo")
+    for thread in threading.enumerate():
+        if thread.name == "lorekeeper-push":
+            thread.join()
+    assert memory.git(remote, "rev-parse", "main") == memory.git(root, "rev-parse", "HEAD")
+
+
+def test_no_remote_no_push(root):
+    memory.write_note(root, "knowledge/a.md", "one", "Anna")  # does not fail without origin
+    assert memory.git(root, "remote") == ""

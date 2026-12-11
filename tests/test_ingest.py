@@ -52,7 +52,7 @@ def test_ingest_writes_original_markdown_log_and_commit(root, tmp_path, monkeypa
     assert "Pro: 59 EUR" in (root / "knowledge/prices.md").read_text()
     assert "seq 1 · " in (root / "TIMELINE.md").read_text()
     assert (root / "CURRENT_STATE.md").read_text() == "# Current state\n\n- updated\n"  # fence removed
-    assert "Anna" in memory.history(root, "knowledge/prices.md")
+    assert "Upload 001_Prices.md - Anna" in memory.history(root, "knowledge/prices.md")
     assert not meta["needs_review"]
 
 

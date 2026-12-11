@@ -1,6 +1,6 @@
 """Ingest: turn an uploaded file into memory, in the order the plan lists.
 
-1. save the original to raw/        5. summarise (Claude Code, Haiku)
+1. save the original to raw/        5. summarise (Claude Code, Sonnet)
 2. convert it to text (Docling)     6. version check, archive what it replaces
 3. render page images to pages/     7. update TIMELINE.md and CURRENT_STATE.md
 4. name it from the filename        8. commit with the uploader's name and seq
@@ -25,6 +25,7 @@ PAGE_MAX_PX = 1568  # long side of a page image; larger images are downscaled by
 SUMMARY_CHARS = 40_000  # how much converted text the summariser reads
 PAGES_TO_CHECK = 3  # page images the summariser looks at
 CLAUDE = os.environ.get("LOREKEEPER_CLAUDE", "claude")
+MODEL = os.environ.get("LOREKEEPER_MODEL", "claude-sonnet-5-5")  # summaries and CURRENT_STATE.md
 OCR = os.environ.get("LOREKEEPER_OCR") == "1"  # off: page images cover scanned pages
 
 
@@ -265,7 +266,7 @@ def unfence(reply: str) -> str:
 
 
 def ask_claude(prompt: str, token: str, images: Path | None = None) -> str:
-    """One headless Claude Code call with Haiku and no MCP servers. With `images`,
+    """One headless Claude Code call with MODEL and no MCP servers. With `images`,
     it runs in that folder and may use only the Read tool, to look at page images.
 
     `token` is the uploader's `claude setup-token` token: usage always counts on
@@ -276,7 +277,7 @@ def ask_claude(prompt: str, token: str, images: Path | None = None) -> str:
     env = os.environ | {"CLAUDE_CODE_OAUTH_TOKEN": token}
     tools = ["--tools", "Read", "--allowedTools", "Read"] if images else ["--tools", ""]
     done = subprocess.run(
-        [CLAUDE, "-p", "--model", "haiku", "--strict-mcp-config", *tools],
+        [CLAUDE, "-p", "--model", MODEL, "--strict-mcp-config", *tools],
         input=prompt, capture_output=True, text=True, timeout=600,
         cwd=images or tempfile.gettempdir(), env=env,
     )

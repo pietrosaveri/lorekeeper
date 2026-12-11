@@ -36,7 +36,7 @@ claude mcp add lorekeeper -- uv run --directory ~/Desktop/lorekeeper lorekeeper 
 
 ## Ingest settings
 
-- Summaries run `claude -p --model haiku` with the uploader's own `claude setup-token` token,
+- Summaries run `claude -p` with Sonnet 5.5 (`LOREKEEPER_MODEL` to change it) and the uploader's own `claude setup-token` token,
   never a login of the server's: in the portal it is linked under Account, and uploads wait
   until it is; on the command line it is `LOREKEEPER_CLAUDE_TOKEN`. Set `LOREKEEPER_CLAUDE`
   if `claude` is not on the PATH.
